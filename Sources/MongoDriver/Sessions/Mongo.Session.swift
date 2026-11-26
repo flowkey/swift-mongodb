@@ -374,6 +374,8 @@ extension Mongo.Session {
     /// that fails with `UnknownTransactionCommitResult`, or with a network error, is
     /// retried alone, with a majority write concern. Both retries stop once `timeLimit`
     /// has passed since the transaction first started; the last error is then reported.
+    /// A retry of the whole transaction waits a random 1 to 10 × attempt milliseconds
+    /// (at most 100) first; a commit retry waits up to 10.
     ///
     /// Standalone `mongod` servers do not support transactions. To use transactions
     /// with a single-node deployment, consider converting it into a single-node
@@ -408,7 +410,9 @@ extension Mongo.Session {
         run body: (Mongo.Transaction) async throws -> Success
     ) async -> Mongo.TransactionResult<Success> {
         let deadline: ContinuousClock.Instant = .now.advanced(by: timeLimit)
+        var attempt: Int = 0
         while true {
+            attempt += 1
             let result: Mongo.TransactionResult<Success> = await self.withTransactionOnce(
                 writeConcern: writeConcern,
                 readConcern: readConcern,
@@ -427,6 +431,9 @@ extension Mongo.Session {
                     .now < deadline else {
                 return result
             }
+
+            //  Back off, jittered, so conflicting transactions do not hammer the primary.
+            try? await Task.sleep(for: .milliseconds(Int.random(in: 1 ... min(10 * attempt, 100))))
         }
     }
 
@@ -484,6 +491,7 @@ extension Mongo.Session {
                         return .commit(success, .unknown(error))
                     }
                     commitWriteConcern = .majority
+                    try? await Task.sleep(for: .milliseconds(Int.random(in: 1 ... 10)))
                 }
             }
         } catch let reason {
