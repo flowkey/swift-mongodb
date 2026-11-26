@@ -58,12 +58,15 @@ extension Mongo.Reply {
 
         let message: String = try bson["errmsg"]?.decode(to: String.self) ?? ""
 
+        let errorLabels: [String] = try bson["errorLabels"]?.decode(to: [String].self) ?? []
+
         if  let code: Int32 = try bson["code"]?.decode() {
             self.init(
                 result: .failure(
                     Mongo.ServerError.init(
                         Mongo.ServerError.Code.init(rawValue: code),
-                        message: message
+                        message: message,
+                        errorLabels: errorLabels
                     )
                 ),
                 operationTime: operationTime,

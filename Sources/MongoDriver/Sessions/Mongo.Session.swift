@@ -343,11 +343,13 @@ extension Mongo.Session {
     @discardableResult
     public func withSnapshotTransaction<Success>(
         writeConcern: Mongo.WriteConcern?,
+        timeLimit: Duration = .seconds(120),
         run body: (Mongo.Transaction) async throws -> Success
     ) async -> Mongo.TransactionResult<Success> {
         await self.withTransaction(
             writeConcern: writeConcern,
             readConcern: .snapshot,
+            timeLimit: timeLimit,
             run: body
         )
     }
@@ -366,6 +368,13 @@ extension Mongo.Session {
     ///         transaction commands with a read concern; command-level read
     ///         concerns will be ignored for the duration of the transaction.
     ///
+    /// Following the transactions specification, `body` runs again in a new transaction
+    /// when it or the commit fails with an error labeled `TransientTransactionError`
+    /// (see ``Mongo/LabeledError``), so it must not keep state between runs. A commit
+    /// that fails with `UnknownTransactionCommitResult`, or with a network error, is
+    /// retried alone, with a majority write concern. Both retries stop once `timeLimit`
+    /// has passed since the transaction first started; the last error is then reported.
+    ///
     /// Standalone `mongod` servers do not support transactions. To use transactions
     /// with a single-node deployment, consider converting it into a single-node
     /// replica set.
@@ -381,11 +390,13 @@ extension Mongo.Session {
     public func withTransaction<Success>(
         writeConcern: Mongo.WriteConcern?,
         readConcern: Mongo.ReadConcern?,
+        timeLimit: Duration = .seconds(120),
         run body: (Mongo.Transaction) async throws -> Success
     ) async -> Mongo.TransactionResult<Success> {
         await self.withTransaction(
             writeConcern: writeConcern,
             readConcern: readConcern.map(Mongo.ReadConcern.Level.ratification(_:)),
+            timeLimit: timeLimit,
             run: body
         )
     }
@@ -393,6 +404,36 @@ extension Mongo.Session {
     private func withTransaction<Success>(
         writeConcern: Mongo.WriteConcern?,
         readConcern: Mongo.ReadConcern.Level?,
+        timeLimit: Duration,
+        run body: (Mongo.Transaction) async throws -> Success
+    ) async -> Mongo.TransactionResult<Success> {
+        let deadline: ContinuousClock.Instant = .now.advanced(by: timeLimit)
+        while true {
+            let result: Mongo.TransactionResult<Success> = await self.withTransactionOnce(
+                writeConcern: writeConcern,
+                readConcern: readConcern,
+                deadline: deadline,
+                run: body
+            )
+
+            let failure: (any Error)?
+            switch result {
+            case .abortion(let error, _):       failure = error
+            case .commit(_, .unknown(let error)): failure = error
+            case _:                             failure = nil
+            }
+            guard   let failure: any Mongo.LabeledError = failure as? any Mongo.LabeledError,
+                    failure.isTransientTransactionError,
+                    .now < deadline else {
+                return result
+            }
+        }
+    }
+
+    private func withTransactionOnce<Success>(
+        writeConcern: Mongo.WriteConcern?,
+        readConcern: Mongo.ReadConcern.Level?,
+        deadline: ContinuousClock.Instant,
         run body: (Mongo.Transaction) async throws -> Success
     ) async -> Mongo.TransactionResult<Success> {
         let connections: Mongo.ConnectionPool
@@ -431,11 +472,19 @@ extension Mongo.Session {
             guard case .started? = self.transaction.phase else {
                 return .commit(success, .cancelled)
             }
-            do {
-                try await transaction.commit(with: writeConcern)
-                return .commit(success, .committed)
-            } catch let error {
-                return .commit(success, .unknown(error))
+            var commitWriteConcern: Mongo.WriteConcern? = writeConcern
+            while true {
+                do {
+                    try await transaction.commit(with: commitWriteConcern)
+                    return .commit(success, .committed)
+                } catch let error {
+                    let isUnknown: Bool = (error as? any Mongo.LabeledError)?.isUnknownTransactionCommitResult
+                        ?? (error is Mongo.NetworkError)
+                    if !isUnknown || .now >= deadline {
+                        return .commit(success, .unknown(error))
+                    }
+                    commitWriteConcern = .majority
+                }
             }
         } catch let reason {
             guard case .started? = self.transaction.phase else {
