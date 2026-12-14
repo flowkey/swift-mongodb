@@ -31,11 +31,8 @@ extension Mongo.Sampler {
                 let deadline: ContinuousClock.Instant = .now.advanced(by: interval)
 
                 let sampleLatency: Duration = try await self.connection.sample(by: deadline)
-                let sample: Double =
-                1e-9 * Double.init(sampleLatency.components.attoseconds) +
-                1e+9 * Double.init(sampleLatency.components.seconds)
 
-                metric = alpha * sample + (1 - alpha) * metric
+                metric = Self.metric(metric, after: sampleLatency, interval: interval, alpha: alpha)
 
                 let rounded: Nanoseconds = .nanoseconds(Int64.init(metric))
 
@@ -49,5 +46,29 @@ extension Mongo.Sampler {
             pool.log(event: Event.errored(error))
             await self.connection.close()
         }
+    }
+}
+extension Mongo.Sampler {
+    /// The latency metric, in nanoseconds, after weighting `sample` by `alpha` against `metric`.
+    ///
+    /// A sample longer than the sampling `interval` outlasted its own deadline: it spanned a
+    /// pause of the whole process, such as a frozen serverless instance, and measures that pause
+    /// rather than the network. It leaves the metric as it was, as the metric shortens every
+    /// command's deadline and a pause counted as latency would fail commands before they are sent.
+    static func metric(
+        _ metric: Double,
+        after sample: Duration,
+        interval: Duration,
+        alpha: Double
+    ) -> Double {
+        guard sample <= interval else {
+            return metric
+        }
+
+        let nanoseconds: Double =
+        1e-9 * Double.init(sample.components.attoseconds) +
+        1e+9 * Double.init(sample.components.seconds)
+
+        return alpha * nanoseconds + (1 - alpha) * metric
     }
 }
